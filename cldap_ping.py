@@ -26,7 +26,7 @@ Usage:
   python3 cldap_ping.py -t 10.0.1.10 -f usernames.txt
   python3 cldap_ping.py -t 10.0.1.10 --recon -f usernames.txt --output valid.txt
 
-Author: Andrew Schwartz (@sw4mp_f0x) / Huntress
+Author: Andrew Schwartz (@4ndr3w6S)
 Series: From Code to Coverage - Part 6
 """
 
