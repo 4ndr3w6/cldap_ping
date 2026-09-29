@@ -105,6 +105,10 @@ Every `miss` above reports `Sam User Unknown Ex`. Note that a disabled account r
 
 A **VALID** result is an enabled, normal user account (`Sam Logon Response`, opcode 19 or 23). A **miss** means "not an enabled normal user account": machine, trust, and DC accounts are excluded by the query filter (AAC = `USER_NORMAL_ACCOUNT`), and disabled accounts are dropped a step later by the account-enabled check. A disabled account and a name that never existed both return `Sam User Unknown Ex` (opcode 25), so the two are indistinguishable on the wire. A **PAUSE** result means the DC is rate-limiting: re-run those names with a larger `--delay`, since a PAUSE is not a verdict on the account.
 
+## Defensive note: honey accounts
+
+Because this tool queries every name in the wordlist, a honeytoken user (a decoy account that no legitimate process ever queries) is a high-fidelity tripwire. Any LDAP Ping naming that account is almost certainly enumeration, and the DC records the query in `netlogon.log` whether the decoy is enabled or disabled (for the TCP variants, Event 5156 also attributes the source IP). The catch, as the post notes, is that this only fires if the decoy is in the attacker's wordlist, so seed decoy names that realistic wordlists and tools would include.
+
 Author: Andrew Schwartz (@4ndr3w6S)
 
 ## License
