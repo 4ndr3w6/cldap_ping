@@ -6,7 +6,7 @@ Two modes:
 1. **Username enumeration** via UDP LDAP Ping (true cLDAP, no TCP connection).
 2. **Anonymous rootDSE recon** via TCP (domain / forest / DC info, no credentials).
 
-Detection-research companion for *"From Code to Coverage, Part 6: What netlogon.log Sees That Event 1644 Never Will."*
+Detection-research companion for [*From Code to Coverage, Part 6: What netlogon.log Sees That Event 1644 Never Will*](https://www.huntress.com/blog/ldap-active-directory-detection-part-six).
 
 ## Expected detection behaviour
 
