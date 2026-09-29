@@ -20,6 +20,16 @@ Expected detection behaviour:
   enum UDP (ours) |     ❌     |     ❌     |     ✅
   ldapnomnom TCP  |     ❌     |     ✅     |     ✅
 
+  Lab-confirmed (Part 6): across 25 inbound cLDAP UDP datagrams to the Netlogon
+  socket, Event 5156 fired ZERO times while netlogon.log logged every one, on
+  the SAME DC where the TCP runs DID produce 5156 (protocol 6, full source IP),
+  so Filtering Platform Connection auditing was on and working. WFP does log UDP
+  flows in general (e.g. outbound DNS, protocol 17), but an unsolicited inbound
+  datagram to an unconnected listening socket does not traverse ALE
+  accept-authorization the way a TCP SYN does, so no per-datagram 5156 is
+  emitted. Event 1644 never fires either: the LDAP Ping is answered by Netlogon
+  and never reaches the LDAP search engine.
+
 Usage:
   python3 cldap_ping.py -t 10.0.1.10 --recon
   python3 cldap_ping.py -t 10.0.1.10 -u tony.soprano
@@ -88,11 +98,21 @@ def ber_enum(value):
 
 
 def ber_integer(value):
-    """Encode an integer as BER INTEGER (tag 0x02)."""
-    if value < 0x80:
-        return bytes([0x02, 0x01, value])
-    else:
-        return bytes([0x02, 0x02, (value >> 8) & 0xFF, value & 0xFF])
+    """Encode a non-negative integer as a BER INTEGER (tag 0x02).
+
+    Uses minimal two's-complement encoding and prepends a 0x00 pad when the
+    top bit of the leading byte is set, so values >= 0x80 are not misread as
+    negative. (The previous 2-byte path encoded 0x8000-0xFFFF as a negative
+    integer, which malformed the messageID for wordlists >= 32768 names.)
+    """
+    if value < 0:
+        raise ValueError("ber_integer only encodes non-negative values")
+    if value == 0:
+        return bytes([0x02, 0x01, 0x00])
+    v = value.to_bytes((value.bit_length() + 7) // 8, 'big')
+    if v[0] & 0x80:
+        v = b'\x00' + v
+    return bytes([0x02]) + ber_length(len(v)) + v
 
 
 def build_ldap_ping(username, message_id=1):
@@ -101,8 +121,20 @@ def build_ldap_ping(username, message_id=1):
 
     The filter is: (&(NtVer=\x06\x00\x00\x00)(AAC=\x10\x00\x00\x00)(User=<username>))
 
-    NtVer = 0x00000006 = NETLOGON_NT_VERSION_1 | NETLOGON_NT_VERSION_5
-    AAC   = 0x00000010 = DS_AVOID_SELF (don't return the queried DC as a candidate)
+    NtVer = 0x00000006 = NETLOGON_NT_VERSION_5 (0x2) | NETLOGON_NT_VERSION_5EX (0x4)
+            Requesting _5EX makes the DC answer with the extended response
+            (LOGON_SAM_LOGON_RESPONSE_EX, opcode 23) for a valid account.
+    AAC   = 0x00000010 = USER_NORMAL_ACCOUNT in the SAMR account-control (ACB)
+            scheme, MS-SAMR 2.2.1.12 — NOT the LDAP userAccountControl attribute,
+            where a normal account is 0x200 and 0x10 is LOCKOUT. This is the
+            AllowableAccountControlBits filter (MS-ADTS 6.3.3): it restricts
+            matches to normal account TYPES, so machine/trust/DC accounts do not
+            match. A disabled-but-normal account still has ACB_NORMAL set and
+            passes this bitmask; it is excluded a step later by the account-
+            enabled check (NlSamVerifyUserAccountEnabled), not by the AAC filter.
+            Both a disabled normal account and a nonexistent principal surface as
+            USER_UNKNOWN_EX (opcode 25), so a "miss" means "not an enabled normal
+            user account", not strictly "does not exist". (NOT DS_AVOID_SELF.)
 
     Both are little-endian 4-byte values stored as LDAP OctetStrings.
 
@@ -110,8 +142,8 @@ def build_ldap_ping(username, message_id=1):
     """
 
     # NtVer and AAC values (little-endian 4-byte)
-    ntver_val = b'\x06\x00\x00\x00'   # NETLOGON_NT_VERSION_1 | NETLOGON_NT_VERSION_5
-    aac_val   = b'\x10\x00\x00\x00'   # DS_AVOID_SELF
+    ntver_val = b'\x06\x00\x00\x00'   # NETLOGON_NT_VERSION_5 | NETLOGON_NT_VERSION_5EX
+    aac_val   = b'\x10\x00\x00\x00'   # USER_NORMAL_ACCOUNT (SAMR ACB, MS-SAMR 2.2.1.12)
 
     def ber_equality_filter(attr, value):
         """Build a BER equalityMatch filter: (attr=value) — tag 0xA3."""
@@ -273,9 +305,14 @@ def parse_response(data):
     return None, data
 
 
-def ldap_ping_udp(target, username, port=389, timeout=2.0, message_id=1):
+def ldap_ping_udp(target, username, port=389, timeout=2.0, message_id=1, retries=2):
     """
-    Send a single cLDAP ping over UDP and return (is_valid, opcode, response_time_ms).
+    Send a cLDAP ping over UDP and return (is_valid, opcode, response_time_ms).
+
+    Opens a fresh UDP socket per call (one flow per query). Retries on timeout
+    up to `retries` attempts, since a single dropped datagram would otherwise be
+    a false "unknown". Ignores datagrams whose source is not the target, so a
+    stray/spoofed packet on the port cannot be mistaken for the DC's reply.
 
     Returns:
         is_valid (bool):     True if account exists and is enabled
@@ -283,24 +320,36 @@ def ldap_ping_udp(target, username, port=389, timeout=2.0, message_id=1):
         elapsed_ms (float):  Round-trip time in milliseconds
     """
     packet = build_ldap_ping(username, message_id)
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(timeout)
-
     try:
-        t0 = time.monotonic()
-        sock.sendto(packet, (target, port))
-        data, _ = sock.recvfrom(4096)
-        elapsed = (time.monotonic() - t0) * 1000
+        target_ip = socket.gethostbyname(target)
+    except socket.gaierror:
+        target_ip = target
 
-        opcode, _ = parse_response(data)
-        is_valid = opcode in VALID_OPCODES
-        return is_valid, opcode, elapsed
+    for _ in range(max(1, retries)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            t0 = time.monotonic()
+            sock.sendto(packet, (target, port))
+            deadline = t0 + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout()
+                sock.settimeout(remaining)
+                data, addr = sock.recvfrom(4096)
+                if addr[0] != target_ip:
+                    continue                     # not from the DC — keep waiting
+                elapsed = (time.monotonic() - t0) * 1000
+                opcode, _ = parse_response(data)
+                is_valid = opcode in VALID_OPCODES
+                return is_valid, opcode, elapsed
+        except socket.timeout:
+            continue                             # retry
+        finally:
+            sock.close()
 
-    except socket.timeout:
-        return False, None, timeout * 1000
-    finally:
-        sock.close()
+    return False, None, timeout * 1000
 
 
 def opcode_name(opcode):
@@ -349,7 +398,6 @@ DC_FUNC_LEVELS = {
     '10': 'Windows Server 2025',
 }
 
-# Also update the ROOTDSE_ATTRS comment
 
 def build_rootdse_request(message_id=1):
     """
@@ -435,73 +483,117 @@ def parse_ber_string(data, offset):
 
 def parse_rootdse_response(data):
     """
-    Extract attribute name/value pairs from LDAP SearchResultEntry response.
+    Extract attribute name/value pairs from an LDAP SearchResultEntry.
     Returns dict of {attr_name: [values]}.
+
+    Bounds-checked and exception-safe: a truncated or malformed buffer yields
+    whatever parsed cleanly rather than raising (which previously discarded all
+    recon via the broad except in query_rootdse).
     """
     results = {}
-    i = 0
-    while i < len(data):
-        # Look for SearchResultEntry: Application 4 = 0x64
-        if data[i] == 0x64:
+    if not data:
+        return results
+    n = len(data)
+    try:
+        i = 0
+        while i < n and data[i] != 0x64:    # find SearchResultEntry [APPLICATION 4]
             i += 1
-            # Skip length
-            if data[i] & 0x80:
-                nb = data[i] & 0x7F
-                i += 1 + nb
-            else:
-                i += 1
-            # DN (OctetString)
-            _, i = parse_ber_string(data, i)
-            # AttributeList: SEQUENCE of SEQUENCE{attr, SET{values}}
-            if i < len(data) and data[i] == 0x30:
-                i += 1
-                if data[i] & 0x80:
-                    nb = data[i] & 0x7F
-                    attr_list_len = int.from_bytes(data[i+1:i+1+nb], 'big')
-                    i += 1 + nb
-                else:
-                    attr_list_len = data[i]
-                    i += 1
-                end = i + attr_list_len
-                while i < end:
-                    if i >= len(data) or data[i] != 0x30:
-                        break
-                    i += 1
-                    if data[i] & 0x80:
-                        nb = data[i] & 0x7F
-                        seq_len = int.from_bytes(data[i+1:i+1+nb], 'big')
-                        i += 1 + nb
-                    else:
-                        seq_len = data[i]
-                        i += 1
-                    seq_end = i + seq_len
-                    attr_name, i = parse_ber_string(data, i)
-                    if attr_name is None:
-                        i = seq_end
-                        continue
-                    values = []
-                    if i < seq_end and data[i] == 0x31:  # SET
-                        i += 1
-                        if data[i] & 0x80:
-                            nb = data[i] & 0x7F
-                            set_len = int.from_bytes(data[i+1:i+1+nb], 'big')
-                            i += 1 + nb
-                        else:
-                            set_len = data[i]
-                            i += 1
-                        set_end = i + set_len
-                        while i < set_end:
-                            val, i = parse_ber_string(data, i)
-                            if val is not None:
-                                values.append(val)
-                            else:
-                                break
-                    if attr_name:
-                        results[attr_name] = values
-                    i = seq_end
-            break
+        if i >= n:
+            return results
         i += 1
+        _, i = _ber_len_at(data, i)         # skip entry length
+        if i is None:
+            return results
+        _, i = parse_ber_string(data, i)    # skip DN
+        if i is None or i >= n or data[i] != 0x30:   # AttributeList SEQUENCE
+            return results
+        i += 1
+        attr_list_len, i = _ber_len_at(data, i)
+        if attr_list_len is None:
+            return results
+        end = min(i + attr_list_len, n)
+        while i < end:
+            if data[i] != 0x30:             # each Attribute is a SEQUENCE
+                break
+            i += 1
+            seq_len, i = _ber_len_at(data, i)
+            if seq_len is None:
+                break
+            seq_end = min(i + seq_len, n)
+            attr_name, i = parse_ber_string(data, i)
+            if attr_name is None:
+                i = seq_end
+                continue
+            values = []
+            if i < seq_end and data[i] == 0x31:      # values SET
+                i += 1
+                set_len, i = _ber_len_at(data, i)
+                if set_len is None:
+                    break
+                set_end = min(i + set_len, n)
+                while i < set_end:
+                    val, i = parse_ber_string(data, i)
+                    if val is None:
+                        break
+                    values.append(val)
+            results[attr_name] = values
+            i = seq_end
+    except (IndexError, ValueError, TypeError):
+        pass
     return results
+
+
+def _ber_len_at(data, offset):
+    """Read a BER length at offset. Return (length, header_end) or (None, None)
+    if the buffer does not yet hold the full length field."""
+    if offset >= len(data):
+        return None, None
+    b = data[offset]
+    if b & 0x80:
+        nb = b & 0x7F
+        if nb == 0:                      # indefinite form not used by LDAP
+            return None, None
+        if offset + 1 + nb > len(data):
+            return None, None            # length bytes not fully arrived
+        return int.from_bytes(data[offset + 1:offset + 1 + nb], 'big'), offset + 1 + nb
+    return b, offset + 1
+
+
+def recv_ldap_message(sock, buf):
+    """Read one complete LDAPMessage (a 0x30 SEQUENCE) from sock, using any
+    bytes already in buf. Returns (message_bytes, remaining_buf), or
+    (None, buf) on close / timeout / non-LDAP data. Length-framed, so it never
+    guesses at boundaries by scanning for a byte value."""
+    while True:
+        if buf and buf[0] != 0x30:
+            return None, buf             # not an LDAPMessage SEQUENCE
+        length, hdr_end = _ber_len_at(buf, 1) if buf else (None, None)
+        if length is not None:
+            total = hdr_end + length
+            if len(buf) >= total:
+                return buf[:total], buf[total:]
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            return None, buf
+        if not chunk:
+            return None, buf
+        buf += chunk
+
+
+def ldap_protocol_op_tag(msg):
+    """Return the protocolOp application tag of an LDAPMessage (e.g. 0x64
+    SearchResultEntry, 0x65 SearchResultDone), or None if unparseable."""
+    length, i = _ber_len_at(msg, 1)      # step over outer SEQUENCE header
+    if length is None or i is None or i >= len(msg):
+        return None
+    if msg[i] != 0x02:                    # messageID INTEGER
+        return None
+    mlen, j = _ber_len_at(msg, i + 1)
+    if mlen is None:
+        return None
+    k = j + mlen
+    return msg[k] if k < len(msg) else None
 
 
 def query_rootdse(target, port=389, timeout=5.0):
@@ -509,8 +601,7 @@ def query_rootdse(target, port=389, timeout=5.0):
     Query rootDSE anonymously over TCP.
     Returns (dict of attributes, error_string).
     """
-    request = build_rootdse_request(message_id=1)
-
+    sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)
@@ -524,30 +615,29 @@ def query_rootdse(target, port=389, timeout=5.0):
         bind_msg = ber_sequence(ber_integer(1) + bind_req)
         sock.sendall(bind_msg)
 
-        # Read bind response (we don't check it — anonymous always succeeds or we timeout)
-        bind_resp = sock.recv(1024)
+        # Read the bind response as a full framed message (we don't inspect it —
+        # anonymous simple bind either succeeds or the search below fails).
+        buf = b''
+        _, buf = recv_ldap_message(sock, buf)
 
-        # Send rootDSE search
-        search_msg = build_rootdse_request(message_id=2)
-        sock.sendall(search_msg)
+        # Send rootDSE search (messageID=2)
+        sock.sendall(build_rootdse_request(message_id=2))
 
-        # Read response — may come in multiple chunks
-        response = b''
+        # Read framed messages until SearchResultDone (0x65) or the peer closes.
+        # We keep the SearchResultEntry (0x64) for parsing.
         sock.settimeout(3.0)
-        try:
-            while True:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                response += chunk
-                # Stop when we have SearchResultDone (0x65 in application tags)
-                if b'\x65' in response[len(response)//2:]:
-                    break
-        except socket.timeout:
-            pass
+        entry = None
+        while True:
+            msg, buf = recv_ldap_message(sock, buf)
+            if msg is None:
+                break
+            tag = ldap_protocol_op_tag(msg)
+            if tag == 0x64:               # SearchResultEntry
+                entry = msg
+            elif tag == 0x65:             # SearchResultDone
+                break
 
-        sock.close()
-        attrs = parse_rootdse_response(response)
+        attrs = parse_rootdse_response(entry) if entry else {}
         return attrs, None
 
     except ConnectionRefusedError:
@@ -556,6 +646,9 @@ def query_rootdse(target, port=389, timeout=5.0):
         return {}, f"Timeout connecting to {target}:{port}"
     except Exception as e:
         return {}, str(e)
+    finally:
+        if sock is not None:
+            sock.close()
 
 
 def format_dc_time(time_str):
@@ -593,12 +686,20 @@ def print_recon_results(attrs, target):
     show('DC Service Name',      'dsServiceName')
     show('Kerberos SPN',         'ldapServiceName')
 
-    # Server name contains site info: CN=DCNAME,CN=Servers,CN=SITE,...
+    # serverName is CN=<dc>,CN=Servers,CN=<site>,CN=Sites,CN=Configuration,DC=...
+    # Anchor on the "CN=Servers" RDN: the DC name is the RDN before it and the
+    # site is the RDN after it. Robust to values that happen to contain 'e'/'Site'.
     server_name = attrs.get('serverName', [''])[0]
     if server_name:
-        parts = server_name.split(',')
-        dc_cn   = next((p.split('=')[1] for p in parts if p.strip().startswith('CN=') and 'Servers' not in p and 'Sites' not in p and 'Configuration' not in p), '')
-        site_cn = next((p.split('=')[1] for p in parts if 'Sites' in server_name and parts.index(p) > 0 and p.strip().startswith('CN=') and p.strip() != 'CN=Servers'), '')
+        rdns = [p.strip() for p in server_name.split(',')]
+        dc_cn = site_cn = ''
+        for idx, rdn in enumerate(rdns):
+            if rdn == 'CN=Servers':
+                if idx - 1 >= 0 and rdns[idx - 1].startswith('CN='):
+                    dc_cn = rdns[idx - 1][3:]
+                if idx + 1 < len(rdns) and rdns[idx + 1].startswith('CN='):
+                    site_cn = rdns[idx + 1][3:]
+                break
         if dc_cn:
             print(f"  │  {'DC NetBIOS Name':<28} {dc_cn}")
         if site_cn:
@@ -662,8 +763,10 @@ def main():
         epilog="""
 Detection fingerprint per mode:
   --recon only       Event 5156 fires (TCP), netlogon.log silent
-  Username enum      Event 5156 silent (UDP), netlogon.log fires
-  Both combined      Event 5156 fires for recon, netlogon.log fires for enum
+  Username enum      netlogon.log fires (UDP); Event 5156 does NOT fire for the
+                     inbound cLDAP datagram (lab-confirmed, Part 6), and Event
+                     1644 never fires (the ping never reaches the LDAP engine)
+  Both combined      recon leaves a TCP 5156; enum leaves only the netlogon.log
 
 Examples:
   python3 cldap_ping.py -t 10.0.1.10 --recon
@@ -679,6 +782,7 @@ Examples:
     parser.add_argument('--recon',          action='store_true',   help='Query rootDSE anonymously via TCP first')
     parser.add_argument('--recon-port',     type=int, default=389, help='TCP port for rootDSE query (default: 389)')
     parser.add_argument('--timeout',        type=float, default=2.0, help='Per-request timeout seconds')
+    parser.add_argument('--retries',        type=int,   default=2,   help='UDP send attempts before declaring a timeout (default: 2)')
     parser.add_argument('--delay',          type=float, default=0.0, help='Delay between requests seconds')
     parser.add_argument('--output', '-o',                   help='Write valid accounts to file')
     parser.add_argument('--quiet', '-q',    action='store_true', help='Only show valid accounts and recon')
@@ -727,7 +831,8 @@ Examples:
     if not args.quiet:
         print(f"[*] Phase 2: UDP cLDAP Ping enumeration — {args.target}:{args.port}")
         print(f"    Transport: UDP (SOCK_DGRAM) — no TCP connection established")
-        print(f"    Detection: Event 5156 WILL NOT fire | netlogon.log WILL capture")
+        print(f"    Detection: netlogon.log WILL capture | Event 5156 does NOT "
+              f"fire for the UDP cLDAP datagram (lab-confirmed)")
         if domain_hint:
             print(f"    Domain:    {domain_hint}")
         print(f"    Usernames: {len(usernames)}")
@@ -737,19 +842,28 @@ Examples:
     hits = 0
     misses = 0
     timeouts = 0
+    paused = 0
+
+    PAUSE_OPCODES = {LOGON_SAM_PAUSE_RESPONSE, LOGON_SAM_PAUSE_RESPONSE_EX}
 
     for i, username in enumerate(usernames, 1):
         is_valid, opcode, elapsed_ms = ldap_ping_udp(
             args.target, username,
             port=args.port,
             timeout=args.timeout,
-            message_id=i % 65535
+            message_id=i % 65535,
+            retries=args.retries
         )
 
         if opcode is None:
             timeouts += 1
             if not args.quiet:
                 print(f"  TIMEOUT  {username}")
+        elif opcode in PAUSE_OPCODES:
+            # DC is throttling — this is NOT a verdict on the account. Treating
+            # it as a miss would silently corrupt results during fast runs.
+            paused += 1
+            print(f"  PAUSE    {username:<30} [DC throttling — result unreliable] {elapsed_ms:.1f}ms")
         elif is_valid:
             hits += 1
             valid_accounts.append(username)
@@ -763,8 +877,11 @@ Examples:
             time.sleep(args.delay)
 
     print()
-    print(f"[*] Done — {hits} valid / {misses} unknown / {timeouts} timeout "
-          f"({len(usernames)} total)")
+    print(f"[*] Done — {hits} valid / {misses} unknown / {timeouts} timeout"
+          f"{f' / {paused} PAUSED' if paused else ''} ({len(usernames)} total)")
+    if paused:
+        print(f"[!] {paused} response(s) were DC PAUSE (rate-limiting), not account "
+              f"verdicts. Re-run those with a larger --delay; results are incomplete.")
 
     if args.output and valid_accounts:
         with open(args.output, 'w') as f:
