@@ -37,10 +37,26 @@ $ python3 cldap_ping.py --recon -t 10.0.1.10 -f usernames.txt
   ┌─ rootDSE Recon — 10.0.1.10 ───────────────────────────────────
   │  DC Hostname                  BADABING.newjersey.sopranos.local
   │  Domain                       DC=newjersey,DC=sopranos,DC=local
+  │  Forest Root                  DC=newjersey,DC=sopranos,DC=local
+  │  Configuration NC             CN=Configuration,DC=newjersey,DC=sopranos,DC=local
+  │  DC Service Name              CN=NTDS Settings,CN=BADABING,CN=Servers,CN=Default-First-Site-Name,CN=Sites,CN=Configuration,DC=newjersey,DC=sopranos,DC=local
+  │  Kerberos SPN                 newjersey.sopranos.local:badabing$@NEWJERSEY.SOPRANOS.LOCAL
   │  DC NetBIOS Name              BADABING
   │  AD Site                      Default-First-Site-Name
+  │  Naming Contexts              DC=newjersey,DC=sopranos,DC=local
+  │                               CN=Configuration,DC=newjersey,DC=sopranos,DC=local
+  │                               CN=Schema,CN=Configuration,DC=newjersey,DC=sopranos,DC=local
+  │                               DC=DomainDnsZones,DC=newjersey,DC=sopranos,DC=local
+  │                               DC=ForestDnsZones,DC=newjersey,DC=sopranos,DC=local
   │  Domain Functional Level      Windows Server 2025 (10)
+  │  Forest Functional Level      Windows Server 2025 (10)
+  │  DC Functional Level          Windows Server 2025 (10)
+  │  DC Current Time              2026-09-29 19:44:58 UTC
+  │  LDAP Versions                3, 2
+  │  SASL Mechanisms              GSSAPI, GSS-SPNEGO, EXTERNAL, DIGEST-MD5
   │  Global Catalog Ready         TRUE
+  │  AD Synchronized              TRUE
+  │  Highest Committed USN        240876
   └───────────────────────────────────────────────────────
 
   [!] Detection note: rootDSE query uses TCP — Event 5156 fires.
@@ -49,15 +65,21 @@ $ python3 cldap_ping.py --recon -t 10.0.1.10 -f usernames.txt
 [*] Phase 2: UDP cLDAP Ping enumeration — 10.0.1.10:389
     Transport: UDP (SOCK_DGRAM) — no TCP connection established
     Detection: netlogon.log WILL capture | Event 5156 does NOT fire for the UDP cLDAP datagram (lab-confirmed)
-    Usernames: 5
+    Domain:    newjersey.sopranos.local
+    Usernames: 10
 
-  miss     administrator                  [Sam User Unknown Ex] 2.0ms
-  VALID    tony.soprano                   [Sam Logon Response Ex] 1.5ms
-  miss     junior.soprano                 [Sam User Unknown Ex] 1.7ms
+  miss     administrator                  [Sam User Unknown Ex] 2.1ms
+  VALID    tony.soprano                   [Sam Logon Response Ex] 1.6ms
+  miss     junior.soprano                 [Sam User Unknown Ex] 1.8ms
   VALID    carmela.soprano                [Sam Logon Response Ex] 1.4ms
-  miss     nonexistent.user1              [Sam User Unknown Ex] 1.5ms
+  miss     christopher.moltisanti         [Sam User Unknown Ex] 1.5ms
+  VALID    paulie.gualtieri               [Sam Logon Response Ex] 1.5ms
+  VALID    silvio.dante                   [Sam Logon Response Ex] 1.3ms
+  miss     bobby.baccalieri               [Sam User Unknown Ex] 2.4ms
+  miss     nonexistent.user1              [Sam User Unknown Ex] 1.3ms
+  miss     definitely.not.real            [Sam User Unknown Ex] 1.6ms
 
-[*] Done — 2 valid / 3 unknown / 0 timeout (5 total)
+[*] Done — 4 valid / 6 unknown / 0 timeout (10 total)
 ```
 
 Every `miss` above reports `Sam User Unknown Ex`. Note that a disabled account returns that same response, so a disabled-but-real name is indistinguishable from one that never existed (see [Reading the results](#reading-the-results)).
