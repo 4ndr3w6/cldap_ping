@@ -6,6 +6,8 @@ Two modes:
 1. **Username enumeration** via UDP LDAP Ping (true cLDAP, no TCP connection).
 2. **Anonymous rootDSE recon** via TCP (domain / forest / DC info, no credentials).
 
+**There is no `--udp`/`--tcp` flag — the transport is fixed by the mode, not chosen by the user.** Username enumeration (`-u` / `-f`) always goes over UDP (`socket.SOCK_DGRAM`); the `--recon` rootDSE lookup always goes over TCP (`socket.SOCK_STREAM`, a real anonymous LDAPv3 bind). Run both together (`--recon -f ...`) and the recon runs first on TCP, then each name is pinged on UDP. `-p/--port` sets the UDP ping port and `--recon-port` the TCP recon port (both default 389). This split is deliberate: the UDP ping is what keeps enumeration out of Event 5156, so exposing a flag to send it over TCP would defeat the tool's whole point.
+
 Detection-research companion for [*From Code to Coverage, Part 6: What netlogon.log Sees That Event 1644 Never Will*](https://www.huntress.com/blog/ldap-active-directory-detection-part-six).
 
 ## Expected detection behaviour
